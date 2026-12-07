@@ -55,7 +55,7 @@ plt.tight_layout()
 plt.show()
 
 
-# --- Punto 3 migliorato: Ampiezza massima in funzione di omega_f ---
+# --- Punto 3: Ampiezza massima in funzione di omega_f ---
 omega_f_vals = np.linspace(0.2, 5.0, 300)
 ampiezze_max = []
 

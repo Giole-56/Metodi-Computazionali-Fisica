@@ -1,0 +1,284 @@
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import integrate, interpolate
+
+
+# =============================================================================
+# CLASSI DEL PACCHETTO (Stella, Atmosfera, Sensore)
+# =============================================================================
+
+class Stella:
+    """Rappresenta una stella caratterizzata da un nome e dalla sua temperatura."""
+    h = 6.62607015e-34  # Costante di Planck (J s)
+    c = 3.0e8           # Velocità della luce nel vuoto (m/s)
+    k_B = 1.380649e-23  # Costante di Boltzmann (J/K)
+
+    def __init__(self, nome: str, temperatura: float):
+        self.nome = nome
+        self.temperatura = float(temperatura)
+
+    def emissione_corpo_nero(self, lambdas: np.ndarray) -> np.ndarray:
+        esponente = np.clip((self.h * self.c) / (lambdas * self.k_B * self.temperatura), None, 700)
+        num = 2 * self.h * self.c**2
+        den = (lambdas**5) * (np.exp(esponente) - 1)
+        return num / den
+
+    def densita_fotoni(self, lambdas: np.ndarray) -> np.ndarray:
+        esponente = np.clip((self.h * self.c) / (lambdas * self.k_B * self.temperatura), None, 700)
+        num = 2 * self.c
+        den = (lambdas**4) * (np.exp(esponente) - 1)
+        return num / den
+
+    def flusso_fotonico_da_array(self, lambdas: np.ndarray, trasmissivita: np.ndarray = None) -> float:
+        spettro = self.densita_fotoni(lambdas)
+        if trasmissivita is not None:
+            spettro = spettro * trasmissivita
+        return float(integrate.simpson(y=spettro, x=lambdas))
+
+    def derivata_spettro_fotoni(self, lambdas: np.ndarray) -> np.ndarray:
+        return np.gradient(self.densita_fotoni(lambdas), lambdas)
+
+    def __repr__(self):
+        return f"Stella(nome='{self.nome}', T={self.temperatura} K)"
+
+
+class Atmosfera:
+    """Modella spessore di massa d'aria, scattering di Rayleigh e assorbimento O3."""
+    R_TERRA = 6.371e6
+    S_ZENITH_DEFAULT = 8000.0
+    N_ARIA_DEFAULT = 1.00029
+    N_MOLEC_DEFAULT = 2.504e25
+
+    def __init__(
+        self,
+        abilita_rayleigh: bool = True,
+        abilita_ozono: bool = True,
+        s_zenith: float = S_ZENITH_DEFAULT,
+        r_terra: float = R_TERRA,
+        n_aria: float = N_ARIA_DEFAULT,
+        densita_molecole: float = N_MOLEC_DEFAULT,
+        colonna_ozono: float = 8.0e22,
+        percorso_ozono: float = 1.0,
+        file_ozono: str = None,
+        unita_lambda_file: str = "nm",
+        unita_sigma_file: str = "cm2",
+    ):
+        self.abilita_rayleigh = abilita_rayleigh
+        self.abilita_ozono = abilita_ozono
+        self.s_zenith = float(s_zenith)
+        self.r_terra = float(r_terra)
+        self.n_aria = float(n_aria)
+        self.densita_molecole = float(densita_molecole)
+        self.colonna_ozono = float(colonna_ozono)
+        self.percorso_ozono = float(percorso_ozono)
+        self._sigma_interp = None
+
+        if file_ozono is not None and os.path.exists(file_ozono):
+            self.carica_sezione_urto_ozono(file_ozono, unita_lambda_file, unita_sigma_file)
+
+    def spessore_orizzontale(self) -> float:
+        return float(np.sqrt((self.r_terra + self.s_zenith)**2 - self.r_terra**2))
+
+    def spessore_massa_aria(self, theta_rad: float | np.ndarray) -> float | np.ndarray:
+        cos_t = np.cos(theta_rad)
+        rt, sz = self.r_terra, self.s_zenith
+        radicando = np.maximum((rt * cos_t)**2 + 2.0 * rt * sz + sz**2, 0.0)
+        s_theta = np.sqrt(radicando) - rt * cos_t
+        return float(s_theta) if np.ndim(theta_rad) == 0 else s_theta
+
+    def coefficiente_rayleigh(self, lambdas: np.ndarray) -> np.ndarray:
+        lam = np.asarray(lambdas, dtype=float)
+        fattore = (self.n_aria**2 - 1.0)**2
+        return ((8.0 * (np.pi**3)) / (3.0 * (lam**4) * self.densita_molecole)) * fattore
+
+    def trasmittanza_rayleigh(self, lambdas: np.ndarray, theta_rad: float = 0.0) -> np.ndarray:
+        lam = np.asarray(lambdas, dtype=float)
+        if not self.abilita_rayleigh:
+            return np.ones_like(lam, dtype=float)
+        s_path = self.spessore_massa_aria(theta_rad)
+        beta = self.coefficiente_rayleigh(lam)
+        return np.exp(-np.clip(beta * s_path, 0.0, 700.0))
+
+    def carica_sezione_urto_ozono(self, percorso_file: str, unita_lambda: str = "nm", unita_sigma: str = "cm2"):
+        righe = []
+        with open(percorso_file, "r", encoding="utf-8", errors="ignore") as f:
+            for riga in f:
+                s = riga.strip()
+                if not s or s.startswith(("#", "!", ";", "/", "*")):
+                    continue
+                parti = s.replace(",", ".").split()
+                if len(parti) >= 2:
+                    try:
+                        righe.append((float(parti[0]), float(parti[1])))
+                    except ValueError:
+                        continue
+        if not righe:
+            raise ValueError(f"Nessun dato numerico valido in {percorso_file}")
+
+        dati = np.array(righe, dtype=float)
+        lam_m = dati[:, 0] * (1e-9 if unita_lambda == "nm" else 1.0)
+        sig_m2 = dati[:, 1] * (1e-4 if unita_sigma == "cm2" else 1.0)
+
+        ordine = np.argsort(lam_m)
+        lam_m, sig_m2 = lam_m[ordine], sig_m2[ordine]
+        lam_u, idx_u = np.unique(lam_m, return_index=True)
+        sig_u = sig_m2[idx_u]
+
+        self._sigma_interp = interpolate.interp1d(
+            lam_u, sig_u, kind="linear", bounds_error=False, fill_value=0.0
+        )
+
+    def sezione_urto_ozono(self, lambdas: np.ndarray) -> np.ndarray:
+        lam = np.asarray(lambdas, dtype=float)
+        if self._sigma_interp is None:
+            return np.zeros_like(lam, dtype=float)
+        return np.maximum(self._sigma_interp(lam), 0.0)
+
+    def trasmittanza_ozono(self, lambdas: np.ndarray, theta_rad: float = 0.0) -> np.ndarray:
+        lam = np.asarray(lambdas, dtype=float)
+        if not self.abilita_ozono or self._sigma_interp is None:
+            return np.ones_like(lam, dtype=float)
+        fattore_aria = self.spessore_massa_aria(theta_rad) / max(self.s_zenith, 1e-9)
+        tau_o3 = self.sezione_urto_ozono(lam) * self.colonna_ozono * fattore_aria * self.percorso_ozono
+        return np.exp(-np.clip(tau_o3, 0.0, 700.0))
+
+    def trasmittanza_totale(self, lambdas: np.ndarray, theta_rad: float = 0.0) -> np.ndarray:
+        return self.trasmittanza_rayleigh(lambdas, theta_rad) * self.trasmittanza_ozono(lambdas, theta_rad)
+
+    def osserva_spettro(self, lambdas: np.ndarray, densita_fotoni_iniziale: np.ndarray, theta_rad: float = 0.0) -> np.ndarray:
+        return np.asarray(densita_fotoni_iniziale, dtype=float) * self.trasmittanza_totale(lambdas, theta_rad)
+
+    def derivata_spessore_theta(self, angoli_rad: np.ndarray) -> np.ndarray:
+        return np.gradient(self.spessore_massa_aria(angoli_rad), angoli_rad)
+
+
+class Sensore:
+    """Simula la risposta deterministica e statistica di un sensore."""
+    def __init__(self, nome: str, area: float, sensibilita, tempo_esposizione: float):
+        self.nome = nome
+        self.area = float(area)
+        self.sensibilita = sensibilita
+        self.tempo_esposizione = float(tempo_esposizione)
+
+    def efficienza_spettrale(self, lambdas: np.ndarray) -> np.ndarray:
+        if callable(self.sensibilita):
+            return np.asarray(self.sensibilita(lambdas), dtype=float)
+        return np.full_like(lambdas, float(self.sensibilita), dtype=float)
+
+    def calcola_conteggi_da_spettro(self, lambdas: np.ndarray, flusso_spettrale: np.ndarray) -> float:
+        qe = self.efficienza_spettrale(lambdas)
+        segnale = flusso_spettrale * qe * self.area * self.tempo_esposizione
+        return float(integrate.simpson(y=segnale, x=lambdas))
+
+    def conteggi_cumulativi(self, lambdas: np.ndarray, flusso_spettrale: np.ndarray) -> np.ndarray:
+        qe = self.efficienza_spettrale(lambdas)
+        segnale = flusso_spettrale * qe * self.area * self.tempo_esposizione
+        return integrate.cumulative_trapezoid(y=segnale, x=lambdas, initial=0.0)
+
+    def simula_misura_da_spettro(self, lambdas: np.ndarray, flusso_spettrale: np.ndarray) -> int:
+        segnale_medio = self.calcola_conteggi_da_spettro(lambdas, flusso_spettrale)
+        soglia = 2e9
+        if segnale_medio <= 0:
+            return 0
+        if segnale_medio > soglia:
+            misura = np.random.normal(loc=segnale_medio, scale=np.sqrt(segnale_medio))
+            return max(0, int(round(misura)))
+        return int(np.random.poisson(segnale_medio))
+
+
+# =============================================================================
+# SIMULAZIONE E GRAFICI SUGLI OBIETTIVI DEL PROGETTO
+# =============================================================================
+
+np.random.seed(42)
+
+# Imposta qui il percorso al file reale se disponibile
+FILE_OZONO = "SCIA 03 Temp cross-section V4.1.DAT"
+ha_file_ozono = os.path.exists(FILE_OZONO)
+
+sole = Stella("Sole", 5750.0)
+atm = Atmosfera(
+    abilita_rayleigh=True,
+    abilita_ozono=ha_file_ozono,
+    file_ozono=FILE_OZONO if ha_file_ozono else None,
+)
+sensore = Sensore("Sensore Test", area=1e-7, sensibilita=0.6, tempo_esposizione=1e-3)
+
+lambdas = np.linspace(250e-9, 1100e-9, 1700)
+lambdas_nm = lambdas * 1e9
+
+d0_sole = sole.densita_fotoni(lambdas)
+d_zenit = atm.osserva_spettro(lambdas, d0_sole, theta_rad=0.0)
+d_tramonto = atm.osserva_spettro(lambdas, d0_sole, theta_rad=np.deg2rad(85.0))
+
+fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+fig.suptitle("Propagazione della Luce in Atmosfera — Analisi e Simulazione", fontsize=14, fontweight="bold")
+
+# --- GRAFICO 1: Spettro iniziale vs osservato (Zenit vs Tramonto) ---
+ax1 = axes[0, 0]
+ax1.plot(lambdas_nm, d0_sole * 1e-9, label="Spettro iniziale $D_0(\\lambda)$ (fuori atmosfera)", color="black", linestyle="--")
+ax1.plot(lambdas_nm, d_zenit * 1e-9, label="Osservato allo Zenit ($\\theta = 0^\\circ$)", color="tab:blue")
+ax1.plot(lambdas_nm, d_tramonto * 1e-9, label="Osservato al Tramonto ($\\theta = 85^\\circ$)", color="tab:red")
+ax1.axvspan(380, 750, color="gold", alpha=0.12, label="Banda visibile (380–750 nm)")
+ax1.set_title("1. Effetto di Rayleigh (e Ozono) sullo spettro del Sole")
+ax1.set_xlabel("Lunghezza d'onda $\\lambda$ [nm]")
+ax1.set_ylabel("Densità spettrale di fotoni [$10^9\\;\\mathrm{fotoni}\\cdot\\mathrm{s}^{-1}\\mathrm{m}^{-3}$]")
+ax1.legend(fontsize=8)
+ax1.grid(True, alpha=0.3)
+
+# --- GRAFICO 2: Spessore di massa d'aria S_theta e derivata ---
+ax2 = axes[0, 1]
+angoli_deg = np.linspace(0, 88, 300)
+angoli_rad = np.deg2rad(angoli_deg)
+s_theta_km = atm.spessore_massa_aria(angoli_rad) / 1e3
+ds_dtheta_km = atm.derivata_spessore_theta(angoli_rad) / 1e3
+
+ax2.plot(angoli_deg, s_theta_km, color="tab:green", lw=2, label="Spessore $S_\\theta$ [km]")
+ax2.axhline(atm.s_zenith / 1e3, color="gray", linestyle=":", label=f"$S_{{zenith}} = {atm.s_zenith/1e3:.1f}$ km")
+ax2.axhline(atm.spessore_orizzontale() / 1e3, color="tab:orange", linestyle="--",
+            label=f"$S_{{oriz}} \\approx {atm.spessore_orizzontale()/1e3:.1f}$ km")
+ax2.set_title("2. Spessore di massa d'aria $S_\\theta$ vs angolo zenitale")
+ax2.set_xlabel("Angolo zenitale $\\theta$ [gradi]")
+ax2.set_ylabel("Spessore efficace [km]")
+ax2.legend(fontsize=8)
+ax2.grid(True, alpha=0.3)
+
+# --- GRAFICO 3: Stelle a diverse temperature + conteggi cumulativi ---
+ax3 = axes[1, 0]
+stelle = [
+    Stella("Stella fredda (M)", 3500.0),
+    Stella("Sole (G)", 5750.0),
+    Stella("Stella calda (A)", 9500.0),
+]
+for st in stelle:
+    d_st_atm = atm.osserva_spettro(lambdas, st.densita_fotoni(lambdas), theta_rad=np.deg2rad(30.0))
+    cumulativi = sensore.conteggi_cumulativi(lambdas, d_st_atm)
+    ax3.plot(lambdas_nm, cumulativi, lw=2, label=f"{st.nome} ({st.temperatura:.0f} K)")
+
+ax3.set_title("3. Conteggi cumulativi sul sensore ($\\theta = 30^\\circ$)")
+ax3.set_xlabel("Lunghezza d'onda $\\lambda$ [nm]")
+ax3.set_ylabel("Conteggi cumulativi attesi")
+ax3.legend(fontsize=8)
+ax3.grid(True, alpha=0.3)
+
+# --- GRAFICO 4: Distribuzione statistica delle misure del sensore ---
+ax4 = axes[1, 1]
+ax4.clear()
+n_prove = 500
+for st in stelle:
+    d_st_atm = atm.osserva_spettro(lambdas, st.densita_fotoni(lambdas), theta_rad=np.deg2rad(30.0))
+    media = sensore.calcola_conteggi_da_spettro(lambdas, d_st_atm)
+    # Fluttuazione gaussiana per conteggi elevati (evita perdita di precisione del cast a int)
+    campioni = np.random.normal(loc=media, scale=np.sqrt(media), size=n_prove)
+    scarti = campioni - media
+    ax4.hist(scarti, bins=25, alpha=0.55, label=f"{st.nome} ($\\mu={media:.2e}$, $\\sigma={np.sqrt(media):.1e}$)")
+
+ax4.set_title(f"4. Fluttuazione statistica attorno alla media ({n_prove} prove)")
+ax4.set_xlabel("Scarto rispetto al valore atteso ($N - \\mu$)")
+ax4.set_ylabel("Frequenza")
+ax4.legend(fontsize=8)
+ax4.grid(True, alpha=0.3)
+
+plt.tight_layout(rect=[0, 0, 1, 0.96])
+plt.show()
